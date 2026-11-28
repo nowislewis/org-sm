@@ -52,6 +52,15 @@
       (should (string-match-p "\\`file:/tmp/notes.txt::2\\'" (plist-get ctx :link)))
       (should (string-match-p "notes.txt:2" (org-sm-source-link ctx))))))
 
+(ert-deftest org-sm-source-pdf-context-links-the-page ()
+  ;; One format for a PDF page, whichever reader captured it.
+  (should (equal (org-sm-source-pdf-context
+                  "/books/AI处理器硬件架构设计(作者版).pdf" 12)
+                 '(:kind pdf :file "/books/AI处理器硬件架构设计(作者版).pdf"
+                   :page 12
+                   :link "page:/books/AI处理器硬件架构设计(作者版).pdf::12"
+                   :label "《AI处理器硬件架构设计》p.12"))))
+
 (ert-deftest org-sm-source-context-web ()
   (with-temp-buffer
     (setq-local major-mode 'eww-mode)

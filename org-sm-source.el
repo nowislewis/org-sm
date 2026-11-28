@@ -67,6 +67,14 @@ label only needs enough to recognise the book."
    (string-trim (replace-regexp-in-string "[(（][^)）]*[)）]" "" (or title "")))
    40 nil nil "…"))
 
+(defun org-sm-source-pdf-context (file page)
+  "Return the source plist for PAGE of the PDF FILE.
+The one place a PDF page's link and label are spelled, so a page captured
+in Emacs and the same page captured in a browser cite it identically."
+  (list :kind 'pdf :file file :page page
+        :link (format "page:%s::%d" file page)
+        :label (format "《%s》p.%d" (org-sm-source--short (file-name-base file)) page)))
+
 (defun org-sm-source-context ()
   "Return a plist describing the document being read, or nil.
 Keys: `:kind' (`pdf', `epub', `web' or `file'), `:file', `:page', `:url',
@@ -74,14 +82,10 @@ Keys: `:kind' (`pdf', `epub', `web' or `file'), `:file', `:page', `:url',
 reader buffer is current.  Org buffers return nil on purpose."
   (cond
    ((derived-mode-p 'emureader-mode 'doc-view-mode)
-    (let ((file (abbreviate-file-name (buffer-file-name)))
-          (page (if (derived-mode-p 'emureader-mode)
-                    (emureader-current-doc-pagenumber)
-                  (doc-view-current-page))))
-      (list :kind 'pdf :file file :page page
-            :link (format "page:%s::%d" file page)
-            :label (format "《%s》p.%d"
-                           (org-sm-source--short (file-name-base file)) page))))
+    (org-sm-source-pdf-context (abbreviate-file-name (buffer-file-name))
+                               (if (derived-mode-p 'emureader-mode)
+                                   (emureader-current-doc-pagenumber)
+                                 (doc-view-current-page))))
    ((derived-mode-p 'nov-mode)
     (let ((file (abbreviate-file-name nov-file-name))
           (pos (if (use-region-p) (region-beginning) (point))))
