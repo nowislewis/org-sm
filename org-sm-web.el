@@ -44,8 +44,16 @@
 
 (defcustom org-sm-web-root
   (expand-file-name "web/" (file-name-directory (or load-file-name buffer-file-name "")))
-  "Directory holding the static web UI."
+  "Directory holding the static web UI.
+Served by this package's own `/app' servlet, so the review UI does not
+compete for `httpd-root' with any other web feature."
   :type 'directory)
+
+(defcustom org-sm-web-app-path "/app"
+  "Path prefix that serves the review UI.
+Every feature claims its own prefix instead of sharing `httpd-root', so a
+file server or another package can use that variable freely."
+  :type 'string)
 
 (defcustom org-sm-web-bind "0.0.0.0"
   "Address the server binds to.
@@ -66,8 +74,23 @@ or a trusted LAN.  A token in an HTTP URL does not replace TLS."
 (define-error 'org-sm-web-denied "unauthorized")
 (define-error 'org-sm-web-conflict "card changed since it was loaded")
 
+(defcustom org-sm-web-capture-token-file
+  (locate-user-emacs-file "org-sm-web-token")
+  "File holding the token used by the browser-capture bookmarklet.
+Generated on first use so a saved bookmark keeps working across restarts.
+Only `/capture' checks it; the review UI stays open because typing a token
+into a phone browser on every visit would defeat the point of a phone UI.
+Delete this file to rotate the token (every bookmark then needs regenerating)."
+  :type '(choice (const :tag "Do not persist" nil) file))
+
 (defvar org-sm-web--token nil
-  "Token actually enforced by the running server, or nil.")
+  "Token enforced on the review API, or nil for none.
+Set from `org-sm-web-token'; nil means the review UI needs no token.")
+
+(defvar org-sm-web--capture-token nil
+  "Token enforced on `/capture', independent of `org-sm-web--token'.
+Always populated by `org-sm-web--capture-token' so a bookmarklet can carry it
+while the review UI stays open.")
 
 (defvar org-sm-web--httpd-buffer nil
   "Active `httpd-with-buffer' response buffer for the current servlet call.")
@@ -205,18 +228,25 @@ needs no GET; each write still awaits its POST response."
                          (org-sm-web--card-at-point)))
                      (org-sm-queue-order (org-sm-due-markers #'org-sm-due-p))))))
 
+(defvar-local org-sm-web--response-deferred nil
+  "Non-nil when BODY already sent or deferred the response.
+`httpd-discard-buffer' takes over the reply for asynchronous AI requests;
+this flag is how the servlet knows not to append a JSON body afterwards.
+It replaces a test of simple-httpd's internal `httpd--header-sent', which is
+a private symbol and may change between releases.")
+
 (defmacro org-sm-web--json-servlet (endpoint args &rest body)
   "Define token-gated JSON ENDPOINT whose BODY returns an encodable object.
 ARGS bind from the query string and, for POSTs, the urlencoded body.
 
 Replies are 401 for a missing/stale token and 400 for a bad request.  Both the
 HTTP status and a safe message matter: `httpd-with-buffer' only auto-sends 200,
-so the header is sent by hand here -- doing so sets `httpd--header-sent' and
-suppresses that auto-send.  Raw `error-message-string' is never echoed, because
-on a LAN-facing server it leaks absolute filesystem paths."
+so the header is sent by hand here.  Raw `error-message-string' is never
+echoed, because on a LAN-facing server it leaks absolute filesystem paths."
   (declare (indent 2) (debug (form sexp body)))
   `(httpd-servlet* ,endpoint application/json ,args
-     (let ((org-sm-web--httpd-buffer (current-buffer)))
+     (let ((org-sm-web--httpd-buffer (current-buffer))
+           (org-sm-web--response-deferred nil))
        (condition-case err
            (progn
              (org-sm-web--authorize!)
@@ -224,7 +254,7 @@ on a LAN-facing server it leaks absolute filesystem paths."
                             ,(if (memq endpoint '(api/session api/hud api/git/diff)) "GET" "POST"))
                (user-error "Wrong HTTP method"))
              (let ((res (progn ,@body)))
-               (unless httpd--header-sent
+               (unless org-sm-web--response-deferred
                  (insert (org-sm-web--json res)))))
          (org-sm-web-denied
           (insert (org-sm-web--json (list :error "unauthorized")))
@@ -371,9 +401,11 @@ extract on such a card would silently mark the wrong span."
   "Require `org-sm-gptel', defer HTTP response, and pass responder to FN."
   (unless (featurep 'org-sm-gptel)
     (user-error "org-sm-gptel is not loaded"))
+  ;; `httpd-discard-buffer' requires the httpd response buffer to be current,
+  ;; and takes over the reply: mark it so the servlet appends no body.
   (let ((proc (with-current-buffer (or org-sm-web--httpd-buffer (current-buffer))
-                (prog1 (httpd-discard-buffer)
-                  (setq httpd--buffer-proc nil)))))
+                (setq org-sm-web--response-deferred t)
+                (httpd-discard-buffer))))
     (funcall
      fn
      (lambda (payload &optional err)
@@ -643,19 +675,52 @@ extensions, so the LAN server cannot be used to read anything else."
     ("svg" 'image/svg+xml) ("png" 'image/png) ("gif" 'image/gif)
     ("webp" 'image/webp) (_ 'image/jpeg)))
 
-(httpd-servlet api/image nil (proc _path _query _request)
+;;;; ---- Serving the UI -----------------------------------------------------
+
+(defun org-sm-web--ui-file (uri-path)
+  "Return the UI file URI-PATH asks for, or nil when it escapes the UI root.
+Only plain file names under the `/app' prefix are served: the UI is a build
+artifact, not a tree to browse, and refusing sub-paths keeps this check
+independent of `httpd-clean-path', whose `..' handling is too lax to trust."
+  (let* ((dir  (file-name-as-directory org-sm-web-app-path))
+         (name (cond ((equal uri-path org-sm-web-app-path) "index.html")
+                     ((equal uri-path dir) "index.html")   ; "/app/"
+                     ((string-prefix-p dir uri-path)
+                      (substring uri-path (length dir)))
+                     (t nil))))
+    (when (and name
+               (not (string-empty-p name))
+               (not (string-match-p "/" name))   ; no sub-paths
+               (not (member name '("." ".."))))
+      (let ((file (expand-file-name name org-sm-web-root)))
+        (and (file-regular-p file)
+             (equal (file-name-directory (file-truename file))
+                    (file-name-directory (file-truename org-sm-web-root)))
+             file)))))
+
+;; The UI is served under its own prefix so `httpd-root' stays free for the
+;; user's file server; see `org-sm-web-app-path'.  `httpd-servlet' injects
+;; PROC itself, so the argument list starts at URI-PATH.
+(httpd-servlet app nil (uri-path _query request)
+  (if-let* ((file (org-sm-web--ui-file uri-path)))
+      (httpd-send-file t file request)
+    (httpd-error t 404)))
+
+(httpd-servlet api/image nil (_path _query _request)
+  ;; `httpd-servlet' injects the process itself; naming it in the argument
+  ;; list shifted every parameter by one and made this endpoint answer 500.
   (condition-case err
       (progn
         (org-sm-web--authorize!)
         (let ((path (org-sm-web--image-path (or (org-sm-web--param "path") ""))))
-          (httpd-with-buffer proc (org-sm-web--image-mime path)
+          (httpd-with-buffer t (org-sm-web--image-mime path)
             (set-buffer-multibyte nil)
             (insert-file-contents-literally path))))
     (error
      (httpd-log `(error ,(error-message-string err)))
-     (httpd-with-buffer proc 'text/plain
+     (httpd-with-buffer t 'text/plain
        (insert "not found")
-       (httpd-send-header proc 'text/plain 404)))))
+       (httpd-send-header t 'text/plain 404)))))
 
 (defun org-sm-web--local-ip ()
   "Return the most likely local LAN IPv4 address as a string.
@@ -683,26 +748,81 @@ or localhost."
       (org-sm-web--local-ip)
     org-sm-web-bind))
 
+(defun org-sm-web--capture-token ()
+  "Return the token `/capture' enforces, generating and persisting one.
+This is deliberately separate from `org-sm-web--token', which gates the review
+API: the review UI must stay reachable from a phone without appending a query
+parameter to every visit, while `/capture' is triggered by a bookmarklet that
+can carry the token invisibly.  A stable value matters because regenerating it
+would break every bookmark the user had already made."
+  (unless (org-string-nw-p org-sm-web--capture-token)
+    (setq org-sm-web--capture-token
+          (or (and org-sm-web-capture-token-file
+                   (file-exists-p org-sm-web-capture-token-file)
+                   (with-temp-buffer
+                     (insert-file-contents org-sm-web-capture-token-file)
+                     (let ((value (string-trim (buffer-string))))
+                       (org-string-nw-p value))))
+              (secure-hash 'sha256 (format "%s-%s" (float-time) (random))))))
+  (when (and org-sm-web-capture-token-file
+             (not (file-exists-p org-sm-web-capture-token-file)))
+    (make-directory (file-name-directory org-sm-web-capture-token-file) t)
+    (with-temp-file org-sm-web-capture-token-file
+      (insert org-sm-web--capture-token)))
+  org-sm-web--capture-token)
+
+(defun org-sm-web--ensure-server ()
+  "Start the web server only if it is stopped, and return its port.
+A server another feature already runs is left untouched: restarting it would
+discard that feature's configuration, which is how a review session silently
+broke a file server before.  A port mismatch is reported instead of fixed,
+because changing a running server's port is the user's decision."
+  (setq org-sm-web--token org-sm-web-token)
+  (org-sm-web--capture-token)
+  (cond
+   ((httpd-running-p)
+    (unless (equal httpd-port org-sm-web-port)
+      (user-error "Web server already runs on %d, not org-sm-web-port (%d); \
+stop it first to switch" httpd-port org-sm-web-port))
+    httpd-port)
+   (t
+    (setq httpd-host org-sm-web-bind
+          httpd-port org-sm-web-port
+          ;; Give the default `/` servlet a root, so opening the bare host also
+          ;; shows the UI.  Without it a bookmark to `IP:PORT/' is a 404, which
+          ;; browsers report as "connection refused".
+          httpd-root org-sm-web-root
+          httpd-serve-files t)
+    (httpd-start)
+    httpd-port)))
+
 ;;;###autoload
-(defun org-sm-web-start ()
-  "Start the local org-sm review server.
-If the server is already running, it restarts cleanly."
+(defun org-sm-web-serve ()
+  "Serve the review UI, starting the web server only when needed.
+Idempotent: calling it while the server runs is harmless and changes
+nothing.  `httpd-root' is set to `org-sm-web-root' only when this call starts
+the server, so a server configured by another feature keeps its own root."
   (interactive)
   (ignore-errors (require 'org-sm-gptel))
-  (when (httpd-running-p)
-    (httpd-stop))
-  (setq org-sm-web--token org-sm-web-token
-        httpd-host org-sm-web-bind
-        httpd-port org-sm-web-port
-        httpd-root org-sm-web-root)
-  (httpd-start)
-  (message "org-sm-web: phone URL http://%s:%d/%s%s"
+  (org-sm-web--ensure-server)
+  (message "org-sm-web: phone URL http://%s:%d%s%s%s"
            (org-sm-web--display-host)
-           org-sm-web-port
+           httpd-port
+           org-sm-web-app-path
            (if org-sm-web--token (format "?t=%s" org-sm-web--token) "")
-           (if (equal org-sm-web-bind "127.0.0.1")
-               " (requires SSH port forwarding)"
-             " (trusted LAN only)")))
+           (cond ((equal org-sm-web-bind "127.0.0.1")
+                  " (requires SSH port forwarding)")
+                 ((equal org-sm-web-bind "0.0.0.0")
+                  " (trusted LAN only)")
+                 (t ""))))
+
+;;;###autoload
+(defun org-sm-web-start ()
+  "Start the web server and serve the review UI.
+Kept for compatibility; it now behaves exactly like `org-sm-web-serve' and
+deliberately no longer restarts a running server."
+  (interactive)
+  (org-sm-web-serve))
 
 ;;;###autoload
 (defun org-sm-web-stop ()

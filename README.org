@@ -286,8 +286,14 @@ Local-network mobile UI (requires [[https://github.com/skeeto/emacs-web-server][
 
 #+begin_src elisp
 (require 'org-sm-web)
-(org-sm-web-start) ; prints http://LAN-IP:8842/
+(org-sm-web-serve) ; prints http://LAN-IP:8842/app
 #+end_src
+
+The UI lives under its own =/app= prefix rather than at =/=, which means this
+package never claims =httpd-root=.  That variable stays free for a file server
+or another package, and =org-sm-web-serve= is idempotent: it starts the server
+only when it is stopped, and never restarts one another feature configured.
+=org-sm-web-start= remains as an alias with the same behaviour.
 
 - Serves the same ~org-sm-queue-order~ queue (taking the first 6 cards for a
   light session).
