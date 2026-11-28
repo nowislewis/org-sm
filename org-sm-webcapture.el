@@ -1,4 +1,4 @@
-;;; org-sm-webcapture.el --- Capture a browser selection into org-sm -*- lexical-binding: t; -*-
+;;; org-sm-webcapture.el --- Capture browser text into org-sm -*- lexical-binding: t; -*-
 
 ;; Author: Lewis Liu
 ;; Package-Requires: ((emacs "29.1") (org-sm "0.1") (simple-httpd "1.6"))
@@ -7,23 +7,32 @@
 ;;; Commentary:
 ;;
 ;; A browser bookmarklet POSTs the current page's URL, title and selection to
-;; the org-sm web server, and the text lands in the ordinary
-;; `org-sm-capture-mode' buffer.  Capture itself stays in org-sm: this module
-;; only carries text across the process boundary and hands it to
-;; `org-sm--capture-buffer', so editing, `C-c C-c' and routing behave exactly
-;; as they do for a PDF or EPUB extract.
+;; the org-sm web server, which files the text as a topic card in
+;; `org-sm-capture-target-file' -- silently, because a selection is an
+;; explicit choice.  Capture itself stays in org-sm: this module only carries
+;; text across the process boundary into `org-sm-capture-card'.
 ;;
-;; This endpoint deliberately does NOT run `org-sm-web--authorize!'.  That
-;; check requires Origin to equal http://<Host>, which a bookmarklet can never
-;; satisfy: its JavaScript runs in the source page, so the posted Origin is
-;; that site (https://example.com), never localhost.  Authorization is instead
-;; the token, checked here, plus the Host check below -- which still defeats
-;; DNS rebinding, because a rebound page carries the attacker's hostname.
+;; When the page exposes no selection -- a browser PDF viewer, a canvas
+;; reader such as WeRead -- the bookmarklet reads the clipboard instead and
+;; sends it as `clip'.  Clipboard text may be stale, so the server answers
+;; with a paste pad prefilled with it and saves only once the user submits.
+;; A denied clipboard read leaves the same pad empty, ready for Ctrl+V, so
+;; the fallback never fails silently.  Every request other than a POST with
+;; a non-blank `body' gets that pad: pin the URL in a sidebar to capture text
+;; copied from any other app.
+;;
+;; The endpoint does NOT run `org-sm-web--authorize!'.  That check requires
+;; Origin to equal http://<Host>, which a bookmarklet can never satisfy: its
+;; JavaScript runs in the source page, so the posted Origin is that site.
+;; The mandatory token is the whole gate.  No Host check is layered on top:
+;; a DNS-rebinding page lacks the token, and anyone holding the token can
+;; post cross-site with our own Host anyway, so Host would block nothing.
 ;;
 ;; Usage:
 ;;   (require 'org-sm-webcapture)
 ;;   (org-sm-web-start)                  ; the endpoint lives on that server
 ;;   M-x org-sm-webcapture-bookmarklet   ; copy the bookmarklet
+;;   M-x org-sm-webcapture-pad-url       ; copy the paste-pad URL to pin
 ;;
 ;; The endpoint is only reachable while the org-sm web server is running:
 ;; simple-httpd is a single global instance, so there is no second port.
@@ -32,36 +41,22 @@
 
 (require 'subr-x)
 (require 'json)
-(require 'url-parse)
+(require 'xml)
 (require 'org-sm)
 (require 'org-sm-web)
 (require 'org-sm-source)
 (require 'simple-httpd)
 
 (defgroup org-sm-webcapture nil
-  "Capture a browser selection into org-sm."
+  "Capture browser text into org-sm."
   :group 'org-sm
   :prefix "org-sm-webcapture-")
 
 ;; `org-sm-import-priority' lives in org-sm-import, which this module does not
-;; load (it pulls in pandoc machinery).  Default it here so the read-later path
-;; works even when only this file is loaded; when the importer is loaded, its
+;; load (it pulls in pandoc machinery).  Default it here so capture works
+;; even when only this file is loaded; when the importer is loaded, its
 ;; `defcustom' wins for anything that binds it.
 (defvar org-sm-import-priority ?C)
-
-(defcustom org-sm-webcapture-confirm nil
-  "Non-nil means a capture opens an editable draft first.
-Turn it off for a read-later inbox: the card is written straight to
-`org-sm-capture-target-file' at `org-sm-import-priority', with no window
-stealing focus while you browse.  Both paths share `org-sm-capture-card', so
-`:SOURCE:', scheduling and file routing stay identical."
-  :type 'boolean)
-
-(defcustom org-sm-webcapture-min-chars 0
-  "Reject selections whose trimmed length is at or below this many characters.
-Left at 0, any non-blank selection is accepted: a short fragment is often
-exactly the sentence worth remembering, so size is the reviewer's call."
-  :type 'integer)
 
 (defcustom org-sm-webcapture-query-blocklist
   '("utm_" "fbclid" "gclid" "msclkid" "yclid" "_hsenc" "_hsmi"
@@ -78,269 +73,172 @@ exact-string citation lookup `org-sm-source--file-citing' relies on."
   :type '(repeat string))
 
 (defun org-sm-webcapture--clean-url (url)
-  "Return URL without tracking parameters or a text-fragment.
+  "Return URL without tracking parameters or a text fragment, or nil if blank.
 Parameters are filtered textually rather than through
 `url-parse-query-string', which rewrites `b=' into `b' and can change what a
-site receives.  A `#:~:text=' fragment is dropped too: Safari appends the
-whole selected passage to it, which can dwarf the URL itself."
+site receives.  Only the `:~:text=' directive is cut from the fragment:
+browsers append the whole selected passage to it, while an ordinary
+fragment such as a PDF's `#page=12' is provenance worth keeping."
   (when (org-string-nw-p url)
     (let* ((url (string-trim url))
+           (directive (string-search ":~:" url))
+           (url (string-remove-suffix "#" (if directive (substring url 0 directive) url)))
            (frag (string-search "#" url))
+           (fragment (if frag (substring url frag) ""))
            (url (if frag (substring url 0 frag) url))
            (q (string-search "?" url))
            (base (if q (substring url 0 q) url))
-           (query (and q (substring url (1+ q)))))
-      (if (or (null query) (string-empty-p query))
-          base
-        (let ((kept (seq-remove
-                     (lambda (pair)
-                       (let* ((key (car (split-string pair "=")))
-                              (lower (downcase key)))
-                         (seq-some (lambda (prefix)
-                                     (string-prefix-p (downcase prefix) lower))
-                                   org-sm-webcapture-query-blocklist)))
-                     (split-string query "&" t))))
-          (if kept (concat base "?" (string-join kept "&")) base))))))
+           (kept (and q (seq-remove
+                         (lambda (pair)
+                           (let ((key (downcase (car (split-string pair "=")))))
+                             (seq-some (lambda (prefix)
+                                         (string-prefix-p (downcase prefix) key))
+                                       org-sm-webcapture-query-blocklist)))
+                         (split-string (substring url (1+ q)) "&" t)))))
+      (concat base (if kept (concat "?" (string-join kept "&")) "") fragment))))
 
-(defvar org-sm-webcapture-after-capture-functions nil
-  "Abnormal hook run after a browser capture opens its draft.
-Each function is called with two arguments, the source URL and the title.")
-
-(defun org-sm-webcapture--context (url title)
-  "Return an `org-sm-source-context' plist for a web capture.
-URL may be nil when the page did not expose a usable address; the card is
-still worth keeping, it simply has no provenance to jump back to."
-  (when (org-string-nw-p url)
-    (let ((url (or (org-sm-webcapture--clean-url url) (string-trim url)))
-          (title (string-trim (or title ""))))
-      (list :kind 'web
-            :url url
-            :link url
-            :label (or (org-string-nw-p title) url)))))
-
-(defun org-sm-webcapture--draft-open-p ()
-  "Return non-nil when the shared capture buffer holds an unsubmitted draft.
-Repeating a bookmarklet click while a draft is up must not raise: the user
-is mid-edit and browsers make double submissions easy.  `C-c C-k' aborts."
-  (when-let* ((buf (get-buffer "*org-sm capture*")))
-    (with-current-buffer buf
-      (and (derived-mode-p 'org-sm-capture-mode)
-           (not (string-blank-p (buffer-string)))))))
-
-;;;###autoload
-(defun org-sm-webcapture-capture (body url title)
-  "Capture browser selection BODY with source URL and TITLE.
-Return non-nil when the selection was accepted, nil when it was too short to
-be worth a card or when an unsubmitted draft is already open.
-
-With `org-sm-webcapture-confirm' the text lands in an editable draft; without
-it the card is written immediately to `org-sm-capture-target-file' at
-`org-sm-import-priority', which is the read-later flow.  Both branches share
-`org-sm-capture-card', so `:SOURCE:' and scheduling cannot drift apart."
-  (let ((body (string-trim (or body ""))))
-    (when (> (length body) org-sm-webcapture-min-chars)
-      (let ((context (org-sm-webcapture--context url title)))
-        (if org-sm-webcapture-confirm
-            ;; `org-sm--capture-buffer' errors on a live draft; a browser makes
-            ;; double submissions easy, so check before opening one.
-            (unless (org-sm-webcapture--draft-open-p)
-              (org-sm--capture-buffer body nil nil context)
-              (run-hook-with-args 'org-sm-webcapture-after-capture-functions
-                                  url title)
-              t)
-          (let ((org-sm-capture-source (org-sm-source-link context)))
-            ;; `org-sm-capture-card' leaves the target buffer current on purpose
-            ;; -- its contract says so -- and saves nothing; callers persist it.
-            ;; Save before restoring the browsing buffer, or the card lives only
-            ;; in memory and a later Emacs exit loses it.
-            (let ((origin (current-buffer)))
-              (unwind-protect
-                  (progn
-                    (org-sm-capture-card 'topic body nil nil nil
-                                         (org-sm-source-link context)
-                                         nil org-sm-import-priority)
-                    (let ((save-silently t)) (save-buffer)))
-                (set-buffer origin)))
-            (run-hook-with-args 'org-sm-webcapture-after-capture-functions
-                                url title)
-            t))))))
-
-(defun org-sm-webcapture--accepted-page (body url title)
-  "Return the HTML page confirming a capture of BODY from URL titled TITLE."
-  (let ((preview (truncate-string-to-width (string-trim body) 200 nil nil "…")))
-    (concat
-     "<!doctype html><meta charset=utf-8><title>captured</title>"
-     "<style>body{font:16px/1.7 system-ui,sans-serif;max-width:38em;margin:3em auto;"
-     "padding:0 1.5em;color:#222}code{background:#f4f4f4;padding:.1em .3em}"
-     ".src{color:#666;word-break:break-all}blockquote{border-left:3px solid #ddd;"
-     "margin:1.5em 0;padding:.2em 0 .2em 1em;color:#444;white-space:pre-wrap}</style>"
-     "<h1>已捕获</h1>"
-     "<p>切回 Emacs 编辑，<code>C-c C-c</code> 提交，<code>C-c C-k</code> 丢弃。</p>"
-     (when (org-string-nw-p title)
-       (format "<p class=src><strong>%s</strong></p>"
-               (org-sm-webcapture--escape (string-trim title))))
-     (if (org-string-nw-p url)
-         (format "<p class=src>%s</p>" (org-sm-webcapture--escape url))
-       "<p class=src>（此页面未提供可用网址，卡片无来源链接）</p>")
-     (when (org-string-nw-p preview)
-       (format "<blockquote>%s</blockquote>" (org-sm-webcapture--escape preview))))))
-
-(defun org-sm-webcapture--skipped-page (body)
-  "Return the HTML page explaining why BODY produced no card."
-  (concat
-   "<!doctype html><meta charset=utf-8><title>not captured</title>"
-   "<style>body{font:16px/1.7 system-ui,sans-serif;max-width:38em;margin:3em auto;"
-   "padding:0 1.5em;color:#222}</style>"
-   "<h1>没有可捕获的内容</h1>"
-   (if (string-blank-p (or body ""))
-       "<p>没有选中文字。先选中要摘的段落，再点一次书签。</p>"
-     (format "<p>选区只有 %d 个字符，未达 <code>org-sm-webcapture-min-chars</code> 的门槛。</p>"
-             (length (string-trim body))))))
-
-(defun org-sm-webcapture--duplicate-page ()
-  "Return the HTML page explaining that a draft is already open."
-  (concat
-   "<!doctype html><meta charset=utf-8><title>draft pending</title>"
-   "<style>body{font:16px/1.7 system-ui,sans-serif;max-width:38em;margin:3em auto;"
-   "padding:0 1.5em;color:#222}</style>"
-   "<h1>已有一张未提交的草稿</h1>"
-   "<p>切回 Emacs，先 <code>C-c C-c</code> 提交或 <code>C-c C-k</code> 丢弃，再抓下一次。"
-   "这样不会覆盖你正在改的文字。</p>"))
-
-(defun org-sm-webcapture--error-page (heading detail)
-  "Return a minimal HTML page carrying HEADING and DETAIL."
-  (concat "<!doctype html><meta charset=utf-8><title>" heading "</title>"
-          "<style>body{font:16px/1.7 system-ui,sans-serif;max-width:38em;"
-          "margin:3em auto;padding:0 1.5em;color:#222}</style>"
-          "<h1>" heading "</h1><p>" detail "</p>"))
-
-(defun org-sm-webcapture--escape (text)
-  "Return TEXT safe to insert into HTML."
-  (let ((escaped (copy-sequence text)))
-    (with-temp-buffer
-      (insert escaped)
-      (httpd-escape-html-buffer)
-      (buffer-string))))
-
-(defun org-sm-webcapture--self-addresses ()
-  "Return this machine's own IPv4 address strings, excluding loopback.
-Accepting these is what lets a phone or another box use the same
-bookmarklet: with `org-sm-web-bind' at 0.0.0.0 the URL the server prints
-carries a LAN address, and a loopback-only whitelist would reject the very
-address Emacs just advertised."
-  (let (ips)
-    (dolist (item (ignore-errors (network-interface-list)))
-      (let ((addr (cdr item)))
-        (when (and (vectorp addr) (= (length addr) 5)
-                   (> (aref addr 0) 0) (/= (aref addr 0) 127))
-          (push (format "%d.%d.%d.%d" (aref addr 0) (aref addr 1)
-                        (aref addr 2) (aref addr 3))
-                ips))))
-    ips))
-
-(defun org-sm-webcapture--host-trusted-p ()
-  "Return non-nil when the request's Host names this machine on our port.
-A page that resolves an attacker hostname to 127.0.0.1 still sends that
-hostname, so this rejects DNS rebinding without depending on Origin.  LAN
-addresses are allowed because `org-sm-web-bind' may be 0.0.0.0; the token
-still gates every write, so a rebound page gains nothing by reaching us."
-  (let ((host (cadr (assoc "Host" httpd-request)))
-        (port (if (boundp 'httpd-port) httpd-port org-sm-web-port)))
-    (or (null host)
-        (member host
-                (mapcar (lambda (h) (format "%s:%d" h port))
-                        (append '("localhost" "127.0.0.1" "[::1]")
-                                (org-sm-webcapture--self-addresses)))))))
-
-(defun org-sm-webcapture--denied! (why)
-  "Signal `org-sm-web-denied' with a log line explaining WHY."
-  (httpd-log `(org-sm-webcapture denied ,why))
-  (signal 'org-sm-web-denied nil))
-
-(defun org-sm-webcapture--method-p ()
-  "Return non-nil when the running request is a POST.
-A bookmarklet submits a form; a plain GET cannot carry a selection large
-enough to matter, so anything else is refused as 405."
-  (equal (caar httpd-request) "POST"))
-
-;; Not `org-sm-web--json-servlet': see the Commentary for why this endpoint
-;; checks the token and Host itself instead of Origin.
-(httpd-servlet* capture text/html (url title body)
-  ;; `org-sm--capture-buffer' calls `pop-to-buffer', so the current buffer is
-  ;; no longer the response buffer by the time we reply.  Keep a handle on it
-  ;; and compose the reply there, or `httpd-send-header' writes the draft into
-  ;; the response and the pending 200 fires afterwards with "header already
-  ;; sent".
-  (let ((response-buffer (current-buffer))
-        (status 200)
-        page)
-    (condition-case err
+(defun org-sm-webcapture--save (body url title)
+  "File BODY as a topic card citing URL and TITLE, and save it to disk.
+URL is already cleaned and may be nil: a page without a usable address still
+yields a card, just one without provenance to jump back to.
+`org-sm-capture-card' leaves the target buffer current on purpose -- its
+contract says so -- and saves nothing; save before restoring the caller's
+buffer, or the card lives only in memory and an Emacs exit loses it."
+  (let ((source (and url (org-sm-source-link
+                          (list :link url
+                                :label (or (org-string-nw-p title) url)))))
+        (origin (current-buffer)))
+    (unwind-protect
         (progn
-          (unless (org-sm-webcapture--method-p) (user-error "Capture needs a POST"))
-          (unless (org-sm-webcapture--host-trusted-p)
-            (org-sm-webcapture--denied! 'host))
-          ;; `/capture' has its own token so the bookmarklet can carry it while
-          ;; the review UI stays open; `org-sm-web--token' gates only the API.
-          (unless (equal (org-sm-web--param "t") org-sm-web--capture-token)
-            (org-sm-webcapture--denied! 'token))
-          (setq page
-                (cond
-                 ((org-sm-webcapture--draft-open-p) (org-sm-webcapture--duplicate-page))
-                 ((org-sm-webcapture-capture body url title)
-                  (org-sm-webcapture--accepted-page body url title))
-                 ((org-sm-webcapture--skipped-page body)))))
-      (org-sm-web-denied
-       (setq status 401
-             page (org-sm-webcapture--error-page
-                   "401 未授权"
-                   (concat "服务器要求 token，书签里的 token 缺失或不是当前值。"
-                           "在 Emacs 里执行 <code>M-x org-sm-webcapture-bookmarklet</code> "
-                           "重新复制书签。"))))
-      (user-error
-       (setq status 405
-             page (org-sm-webcapture--error-page
-                   "405 需要 POST"
-                   "书签通过表单提交，直接打开这个地址不会产生捕获。")))
+          (org-sm-capture-card 'topic body nil nil nil source
+                               nil org-sm-import-priority)
+          (let ((save-silently t)) (save-buffer)))
+      (set-buffer origin))))
+
+(defun org-sm-webcapture--pad (notice url title text)
+  "Return the paste pad: NOTICE above a form prefilled with URL, TITLE, TEXT.
+NOTICE is trusted HTML.  The form posts TEXT back as `body', so submitting
+is the user's confirmation.  Callers keep URL and TITLE after a save, so the
+next excerpt from one source needs only a paste, and refill TEXT whenever it
+was not saved, so no failure costs the user a second copy."
+  (let ((esc (lambda (s) (xml-escape-string (or s "")))))
+    (concat
+     "<!doctype html><meta charset=utf-8>"
+     "<meta name=viewport content='width=device-width,initial-scale=1'>"
+     "<title>org-sm capture</title>"
+     "<style>body{font:15px/1.6 system-ui,sans-serif;max-width:40em;margin:1em auto;"
+     "padding:0 1em;color:#222}input,textarea,button{font:inherit;width:100%;"
+     "box-sizing:border-box;margin:.25em 0;padding:.4em}textarea{min-height:12em}"
+     ".ok{color:#2a7a2a}.warn{color:#a33}blockquote{border-left:3px solid #ddd;"
+     "margin:.8em 0;padding:.1em 0 .1em .8em;color:#555;white-space:pre-wrap}</style>"
+     notice
+     (format "<form method=post accept-charset=UTF-8 action='/capture?t=%s'>"
+             (funcall esc org-sm-web--capture-token))
+     (format "<textarea name=body autofocus placeholder='%s'>%s</textarea>"
+             "粘贴摘录，Ctrl+Enter 存入" (funcall esc text))
+     (format "<input name=url placeholder='%s' value='%s'>"
+             "来源网址（可空；PDF 可加 #page=N）" (funcall esc url))
+     (format "<input name=title placeholder='来源标题（可空）' value='%s'>"
+             (funcall esc title))
+     "<button>存入 org-sm</button></form>"
+     "<script>document.querySelector('textarea').addEventListener('keydown',"
+     "e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))e.target.form.submit()})"
+     "</script>")))
+
+(defun org-sm-webcapture--reply (method body clip url title)
+  "Return (STATUS . HTML) answering a METHOD request to `/capture'.
+Only a POST with non-blank BODY saves.  Everything else -- GET, a blank
+selection, any other method -- gets the pad, prefilled with CLIP: clipboard
+text may be stale, so it is shown for confirmation, never saved directly.
+URL is cleaned here once, so the card and the refilled pad agree."
+  (let ((url (org-sm-webcapture--clean-url url))
+        (title (and title (string-trim title)))
+        (body (string-trim (or body ""))))
+    (condition-case err
+        (if (not (and (equal method "POST") (org-string-nw-p body)))
+            (cons 200 (org-sm-webcapture--pad
+                       (if (org-string-nw-p clip)
+                           "<p>下面是剪贴板内容，确认无误后存入。</p>"
+                         "<p>没有读到选区或剪贴板，请 Ctrl+V 粘贴要摘的内容。</p>")
+                       url title clip))
+          (org-sm-webcapture--save body url title)
+          ;; The bookmarklet's popup is named `org-sm', and only a
+          ;; script-opened window may close itself; a pinned pad stays put.
+          (cons 200 (concat
+                     (org-sm-webcapture--pad
+                      (format "<p class=ok>已存入 org-sm。</p><blockquote>%s</blockquote>"
+                              (xml-escape-string
+                               (truncate-string-to-width body 200 nil nil "…")))
+                      url title nil)
+                     "<script>if(window.name==='org-sm')"
+                     "setTimeout(()=>window.close(),1000)</script>")))
       (error
        (httpd-log `(org-sm-webcapture failed ,(error-message-string err)))
-       (setq status 500
-             page (org-sm-webcapture--error-page
-                   "捕获失败" "详情见 Emacs 的 *httpd* 日志。"))))
-    ;; Reply from the response buffer.  `pop-to-buffer' during capture can let
-    ;; simple-httpd retire the request first, so an "No active request" error
-    ;; here is the normal shape of a double click, not a failure worth logging.
-    (with-current-buffer response-buffer
-      (insert page)
-      (condition-case err
-          (httpd-send-header t "text/html; charset=utf-8" status)
-        (error (httpd-log `(org-sm-webcapture reply-skipped
-                                             ,(error-message-string err))))))))
+       (cons 500 (org-sm-webcapture--pad
+                  (format "<p class=warn>存入失败：%s。内容还在，可以再试一次。</p>"
+                          (xml-escape-string (error-message-string err)))
+                  url title body))))))
+
+;; Not `org-sm-web--json-servlet': see the Commentary for why this endpoint
+;; checks only the token, not Origin.
+(httpd-servlet* capture text/html (url title body clip)
+  (let ((reply
+         ;; `/capture' has its own token so the bookmarklet can carry it while
+         ;; the review UI stays open; `org-sm-web--token' gates only the API.
+         (if (equal (org-sm-web--param "t") org-sm-web--capture-token)
+             (org-sm-webcapture--reply (caar httpd-request) body clip url title)
+           (httpd-log '(org-sm-webcapture denied token))
+           (cons 401 (concat "<!doctype html><meta charset=utf-8><h1>401 未授权</h1>"
+                             "<p>token 缺失或不是当前值。在 Emacs 里执行 "
+                             "<code>M-x org-sm-webcapture-bookmarklet</code> "
+                             "重新复制书签。</p>")))))
+    (insert (cdr reply))
+    (httpd-send-header t "text/html; charset=utf-8" (car reply))))
+
+(defun org-sm-webcapture--endpoint-url ()
+  "Return the `/capture' URL carrying the capture token.
+The bookmarklet posts to it and the pad is served from it, so both clients
+always agree on address and token."
+  (format "http://%s:%d/capture?t=%s" (org-sm-web--display-host) httpd-port
+          (org-sm-web--capture-token)))
+
+;;;###autoload
+(defun org-sm-webcapture-pad-url ()
+  "Copy the paste-pad URL, for a pinned tab or a browser sidebar.
+The pad captures text copied from anywhere, including apps outside the
+browser; the bookmarklet already opens it when a page has no selection."
+  (interactive)
+  (let ((url (org-sm-webcapture--endpoint-url)))
+    (kill-new url)
+    (message "Paste pad URL copied: %s%s" url
+             (if (httpd-running-p) "" "；注意：org-sm-web-serve 未运行"))))
 
 ;;;###autoload
 (defun org-sm-webcapture-bookmarklet ()
-  "Copy a bookmarklet that captures the current selection into org-sm.
-The token, when `org-sm-web-token' is set, is embedded in the bookmarklet;
-that is safe because the POST target is this machine's loopback address, so
-the token never reaches the page's own site."
+  "Copy a bookmarklet that sends the selection, or the clipboard, to org-sm.
+A selection is saved at once.  Without one, the clipboard is read and sent
+as `clip', which the server only shows for confirmation.  The clipboard is
+read before the popup opens because reading needs the page focused, which
+the popup would take.  Embedding the token is safe: the POST goes to this
+Emacs, so the token never reaches the page's own site."
   (interactive)
-  (let* ((token (org-sm-web--capture-token))
-         (url (format "http://%s:%d/capture%s"
-                      (org-sm-web--display-host) httpd-port
-                      (if token (format "?t=%s" token) "")))
-         (js (concat
-              "javascript:(()=>{"
-              "const s=window.getSelection();"
-              "const f=document.createElement('form');"
-              "f.method='POST';f.target='_blank';f.acceptCharset='UTF-8';"
-              (format "f.action=%s;" (json-serialize url))
-              "for(const[k,v]of[['url',location.href],['title',document.title],"
-              "['body',s?s.toString():'']]){"
-              "const i=document.createElement('input');"
-              "i.type='hidden';i.name=k;i.value=v;f.appendChild(i);}"
-              "document.body.appendChild(f);f.submit();f.remove();})()")))
+  (let ((js (concat
+             "javascript:(async()=>{"
+             "const s=String(window.getSelection()||'').trim();let c='';"
+             "if(!s){try{c=await navigator.clipboard.readText()}catch(e){}}"
+             "if(!window.open('','org-sm','popup,width=520,height=600')){"
+             "alert('org-sm：弹窗被拦截，允许本站弹窗后再点一次');return}"
+             "const f=document.createElement('form');"
+             "f.method='POST';f.target='org-sm';f.acceptCharset='UTF-8';"
+             (format "f.action=%s;" (json-serialize (org-sm-webcapture--endpoint-url)))
+             "for(const[k,v]of[['url',location.href],['title',document.title],"
+             "[s?'body':'clip',s||c]]){"
+             "const i=document.createElement('input');"
+             "i.type='hidden';i.name=k;i.value=v;f.appendChild(i);}"
+             "(document.body||document.documentElement).appendChild(f);"
+             "f.submit();f.remove();})()")))
     (kill-new js)
-    (message "Bookmarklet copied (%s)%s"
-             (if token "with token" "no token — 仅本机回环地址可用")
+    (message "Bookmarklet copied%s"
              (if (httpd-running-p) "" "；注意：org-sm-web-serve 未运行，端点不可达"))))
 
 (provide 'org-sm-webcapture)
