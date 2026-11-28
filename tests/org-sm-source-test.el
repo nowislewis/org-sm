@@ -59,7 +59,11 @@
                  '(:kind pdf :file "/books/AI处理器硬件架构设计(作者版).pdf"
                    :page 12
                    :link "page:/books/AI处理器硬件架构设计(作者版).pdf::12"
-                   :label "《AI处理器硬件架构设计》p.12"))))
+                   :label "《AI处理器硬件架构设计》p.12")))
+  ;; Without a page the link opens the document at its start.
+  (should (equal (org-sm-source-pdf-context "/books/x.pdf" nil)
+                 '(:kind pdf :file "/books/x.pdf" :page nil
+                   :link "page:/books/x.pdf" :label "《x》"))))
 
 (ert-deftest org-sm-source-context-web ()
   (with-temp-buffer

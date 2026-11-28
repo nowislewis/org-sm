@@ -45,6 +45,8 @@
 ;;; Code:
 
 (require 'subr-x)
+(require 'url-parse)
+(require 'url-util)
 (require 'json)
 (require 'xml)
 (require 'org-sm)
@@ -102,6 +104,25 @@ fragment such as a PDF's `#page=12' is provenance worth keeping."
                          (split-string (substring url (1+ q)) "&" t)))))
       (concat base (if kept (concat "?" (string-join kept "&")) "") fragment))))
 
+(defun org-sm-webcapture--source (url title)
+  "Return the source plist for a capture from URL titled TITLE, or nil.
+A local PDF -- Chrome's viewer reports a percent-encoded file:// address,
+maybe with #page=N -- is cited through `org-sm-source-pdf-context', exactly
+as capture inside Emacs cites it; any other URL is cited as given."
+  (when url
+    (let* ((parsed (url-generic-parse-url url))
+           (file (and (equal (url-type parsed) "file")
+                      (decode-coding-string
+                       (url-unhex-string (url-filename parsed)) 'utf-8)))
+           (target (url-target parsed)))
+      (if (and file (string-equal-ignore-case (or (file-name-extension file) "")
+                                              "pdf"))
+          (org-sm-source-pdf-context
+           (abbreviate-file-name file)
+           (and target (string-match "\\`page=\\([0-9]+\\)" target)
+                (string-to-number (match-string 1 target))))
+        (list :link url :label (or (org-string-nw-p title) url))))))
+
 (defun org-sm-webcapture--save (body url title)
   "File BODY as a topic card citing URL and TITLE, and save it to disk.
 URL is already cleaned and may be nil: a page without a usable address still
@@ -109,9 +130,7 @@ yields a card, just one without provenance to jump back to.
 `org-sm-capture-card' leaves the target buffer current on purpose -- its
 contract says so -- and saves nothing; save before restoring the caller's
 buffer, or the card lives only in memory and an Emacs exit loses it."
-  (let ((source (and url (org-sm-source-link
-                          (list :link url
-                                :label (or (org-string-nw-p title) url)))))
+  (let ((source (org-sm-source-link (org-sm-webcapture--source url title)))
         (origin (current-buffer)))
     (unwind-protect
         (progn

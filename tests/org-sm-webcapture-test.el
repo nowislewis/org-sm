@@ -202,6 +202,23 @@ Asserting on disk rather than on a buffer catches a card never saved."
                               (cdr reply)))
       (should (string-match-p "<textarea" (cdr reply))))))
 
+(ert-deftest org-sm-webcapture-test-http-local-pdf-cites-like-emacs ()
+  ;; Chrome's PDF viewer sends a percent-encoded file:// URL as the page
+  ;; address; the card must cite the PDF as Emacs-side capture would.
+  (org-sm-webcapture-test--served
+    (org-sm-webcapture-test--http
+     "POST" '(("body" "第一段")
+              ("url" "file:///books/AI%E5%A4%84%E7%90%86%E5%99%A8.pdf#page=7")
+              ("title" "file:///books/AI%E5%A4%84%E7%90%86%E5%99%A8.pdf")))
+    (org-sm-webcapture-test--http
+     "POST" '(("body" "第二段")
+              ("url" "file:///books/AI%E5%A4%84%E7%90%86%E5%99%A8.pdf")))
+    (let ((saved (org-sm-webcapture-test--inbox inbox)))
+      (should (string-search ":SOURCE:   [[page:/books/AI处理器.pdf::7][《AI处理器》p.7]]"
+                             saved))
+      (should (string-search ":SOURCE:   [[page:/books/AI处理器.pdf][《AI处理器》]]"
+                             saved)))))
+
 (ert-deftest org-sm-webcapture-test-http-wrong-token-is-401 ()
   (org-sm-webcapture-test--served
     (let ((reply (org-sm-webcapture-test--http "POST" '(("body" "x")) "bad")))

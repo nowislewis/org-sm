@@ -68,12 +68,13 @@ label only needs enough to recognise the book."
    40 nil nil "…"))
 
 (defun org-sm-source-pdf-context (file page)
-  "Return the source plist for PAGE of the PDF FILE.
+  "Return the source plist for PAGE of the PDF FILE; PAGE nil means the whole.
 The one place a PDF page's link and label are spelled, so a page captured
 in Emacs and the same page captured in a browser cite it identically."
-  (list :kind 'pdf :file file :page page
-        :link (format "page:%s::%d" file page)
-        :label (format "《%s》p.%d" (org-sm-source--short (file-name-base file)) page)))
+  (let ((title (org-sm-source--short (file-name-base file))))
+    (list :kind 'pdf :file file :page page
+          :link (if page (format "page:%s::%d" file page) (concat "page:" file))
+          :label (if page (format "《%s》p.%d" title page) (format "《%s》" title)))))
 
 (defun org-sm-source-context ()
   "Return a plist describing the document being read, or nil.
