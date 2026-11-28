@@ -212,7 +212,9 @@
           (should (org-sm-webcapture-capture
                    "静默捕获的正文" "https://example.com/a?utm_source=x" "标题"))
           (should-not (get-buffer "*org-sm capture*"))
-          (with-current-buffer (find-file-noselect org-sm-capture-file)
+          ;; The card must reach disk: `org-sm-capture-card' saves nothing.
+          (with-temp-buffer
+            (insert-file-contents org-sm-capture-file)
             (should (string-match-p "静默捕获的正文" (buffer-string)))
             ;; Tracking parameters must not reach :SOURCE:.
             (should (string-match-p ":SOURCE:.*example\\.com/a\\]" (buffer-string)))

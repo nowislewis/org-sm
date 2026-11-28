@@ -36,15 +36,18 @@
 (require 'org-sm)
 (require 'org-sm-web)
 (require 'org-sm-source)
-;; Only the value of `org-sm-import-priority' is needed here, so declare it
-;; rather than loading the importer (which pulls in pandoc-backed machinery).
-(defvar org-sm-import-priority)
 (require 'simple-httpd)
 
 (defgroup org-sm-webcapture nil
   "Capture a browser selection into org-sm."
   :group 'org-sm
   :prefix "org-sm-webcapture-")
+
+;; `org-sm-import-priority' lives in org-sm-import, which this module does not
+;; load (it pulls in pandoc machinery).  Default it here so the read-later path
+;; works even when only this file is loaded; when the importer is loaded, its
+;; `defcustom' wins for anything that binds it.
+(defvar org-sm-import-priority ?C)
 
 (defcustom org-sm-webcapture-confirm nil
   "Non-nil means a capture opens an editable draft first.
@@ -64,7 +67,10 @@ exactly the sentence worth remembering, so size is the reviewer's call."
   '("utm_" "fbclid" "gclid" "msclkid" "yclid" "_hsenc" "_hsmi"
     "mc_cid" "mc_eid" "spm" "scm" "share_token" "share_source"
     "from" "isappinstalled" "ref" "ref_src" "sr_share" "s_r"
-    "utm_oi" "scene" "clicktime" "enterid" "sessionid")
+    "utm_oi" "scene" "clicktime" "enterid" "sessionid"
+    ;; Google search result links carry per-session tracing plus viewport size.
+    "sca_esv" "rlz" "sxsrf" "ei" "ved" "sa" "usg" "biw" "bih" "dpr"
+    "oq" "gs_lcp" "sourceid" "client")
   "Query keys to strip from captured URLs, matched as prefixes.
 Tracking parameters make a source link long, leak where the link was opened
 from, and -- because each visit appends different values -- defeat the
@@ -143,13 +149,17 @@ it the card is written immediately to `org-sm-capture-target-file' at
                                   url title)
               t)
           (let ((org-sm-capture-source (org-sm-source-link context)))
-            ;; `org-sm-capture-card' leaves the target buffer current on purpose;
-            ;; put the browsing buffer back so the reply goes to the right place.
+            ;; `org-sm-capture-card' leaves the target buffer current on purpose
+            ;; -- its contract says so -- and saves nothing; callers persist it.
+            ;; Save before restoring the browsing buffer, or the card lives only
+            ;; in memory and a later Emacs exit loses it.
             (let ((origin (current-buffer)))
               (unwind-protect
-                  (org-sm-capture-card 'topic body nil nil nil
-                                       (org-sm-source-link context)
-                                       nil org-sm-import-priority)
+                  (progn
+                    (org-sm-capture-card 'topic body nil nil nil
+                                         (org-sm-source-link context)
+                                         nil org-sm-import-priority)
+                    (let ((save-silently t)) (save-buffer)))
                 (set-buffer origin)))
             (run-hook-with-args 'org-sm-webcapture-after-capture-functions
                                 url title)
