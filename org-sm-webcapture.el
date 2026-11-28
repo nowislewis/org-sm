@@ -6,7 +6,7 @@
 
 ;;; Commentary:
 ;;
-;; A browser bookmarklet POSTs the current page's URL, title and selection to
+;; A browser bookmarklet sends the current page's URL, title and selection to
 ;; the org-sm web server, which files the text as a topic card in
 ;; `org-sm-capture-target-file' -- silently, because a selection is an
 ;; explicit choice.  Capture itself stays in org-sm: this module only carries
@@ -21,12 +21,17 @@
 ;; a non-blank `body' gets that pad: pin the URL in a sidebar to capture text
 ;; copied from any other app.
 ;;
-;; The endpoint does NOT run `org-sm-web--authorize!'.  That check requires
-;; Origin to equal http://<Host>, which a bookmarklet can never satisfy: its
-;; JavaScript runs in the source page, so the posted Origin is that site.
-;; The mandatory token is the whole gate.  No Host check is layered on top:
-;; a DNS-rebinding page lacks the token, and anyone holding the token can
-;; post cross-site with our own Host anyway, so Host would block nothing.
+;; The bookmarklet never submits a form from the source page.  Pages sending
+;; the CSP `upgrade-insecure-requests' (WeRead does) make the browser rewrite
+;; every form submission to https, even to another host, and this plain-http
+;; server cannot answer TLS.  Navigations to another host are left alone, so
+;; the bookmarklet opens the pad by URL and hands it the text by
+;; `postMessage'; the pad then posts it from its own http origin.
+;;
+;; The endpoint does NOT run `org-sm-web--authorize!' or check Host.  The
+;; mandatory token is the whole gate, on the POST and on the message alike:
+;; a DNS-rebinding page lacks it, and anyone holding it can post cross-site
+;; with our own Host anyway, so neither check would block anything.
 ;;
 ;; Usage:
 ;;   (require 'org-sm-webcapture)
@@ -141,9 +146,18 @@ was not saved, so no failure costs the user a second copy."
      (format "<input name=title placeholder='来源标题（可空）' value='%s'>"
              (funcall esc title))
      "<button>存入 org-sm</button></form>"
-     "<script>document.querySelector('textarea').addEventListener('keydown',"
-     "e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))e.target.form.submit()})"
-     "</script>")))
+     "<script>const f=document.forms[0];"
+     "f.elements.body.addEventListener('keydown',"
+     "e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))f.submit()});"
+     ;; The bookmarklet's handoff: post its text back here, so the server
+     ;; alone decides whether to save `body' or ask about `clip'.  A pinned
+     ;; pad has no opener, so it never asks.
+     "addEventListener('message',e=>{const d=e.data;"
+     (format "if(!d||d.t!==%s)return;" (json-serialize org-sm-web--capture-token))
+     "for(const k of['url','title','body','clip']){let i=f.elements[k];"
+     "if(!i){i=document.createElement('input');i.type='hidden';i.name=k;"
+     "f.appendChild(i)}i.value=d[k]||''}f.submit()});"
+     "if(window.opener)opener.postMessage('org-sm-ready','*')</script>")))
 
 (defun org-sm-webcapture--reply (method body clip url title)
   "Return (STATUS . HTML) answering a METHOD request to `/capture'.
@@ -219,24 +233,28 @@ browser; the bookmarklet already opens it when a page has no selection."
 A selection is saved at once.  Without one, the clipboard is read and sent
 as `clip', which the server only shows for confirmation.  The clipboard is
 read before the popup opens because reading needs the page focused, which
-the popup would take.  Embedding the token is safe: the POST goes to this
-Emacs, so the token never reaches the page's own site."
+the popup would take.  The popup opens the pad and receives the text by
+`postMessage' addressed to this server's origin, so neither the text nor
+the token reaches the page's own site."
   (interactive)
-  (let ((js (concat
-             "javascript:(async()=>{"
-             "const s=String(window.getSelection()||'').trim();let c='';"
-             "if(!s){try{c=await navigator.clipboard.readText()}catch(e){}}"
-             "if(!window.open('','org-sm','popup,width=520,height=600')){"
-             "alert('org-sm：弹窗被拦截，允许本站弹窗后再点一次');return}"
-             "const f=document.createElement('form');"
-             "f.method='POST';f.target='org-sm';f.acceptCharset='UTF-8';"
-             (format "f.action=%s;" (json-serialize (org-sm-webcapture--endpoint-url)))
-             "for(const[k,v]of[['url',location.href],['title',document.title],"
-             "[s?'body':'clip',s||c]]){"
-             "const i=document.createElement('input');"
-             "i.type='hidden';i.name=k;i.value=v;f.appendChild(i);}"
-             "(document.body||document.documentElement).appendChild(f);"
-             "f.submit();f.remove();})()")))
+  (let* ((url (org-sm-webcapture--endpoint-url))
+         (js (concat
+              "javascript:(async()=>{"
+              "const s=String(window.getSelection()||'').trim();let c='';"
+              "if(!s){try{c=await navigator.clipboard.readText()}catch(e){}}"
+              (format "const d={t:%s,url:location.href,title:document.title,"
+                      (json-serialize org-sm-web--capture-token))
+              "body:s,clip:s?'':c};"
+              (format "const u=%s;let w;" (json-serialize url))
+              ;; The pad reports ready to its opener -- Chrome repoints a
+              ;; reused popup's opener at the latest caller -- and only then
+              ;; can the message reach the pad's origin.
+              "const h=e=>{if(e.source===w&&e.data==='org-sm-ready'){"
+              "removeEventListener('message',h);w.postMessage(d,new URL(u).origin)}};"
+              "addEventListener('message',h);"
+              "w=window.open(u,'org-sm','popup,width=520,height=600');"
+              "if(!w){removeEventListener('message',h);"
+              "alert('org-sm：弹窗被拦截，允许本站弹窗后再点一次')}})()")))
     (kill-new js)
     (message "Bookmarklet copied%s"
              (if (httpd-running-p) "" "；注意：org-sm-web-serve 未运行，端点不可达"))))

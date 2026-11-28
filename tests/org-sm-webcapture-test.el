@@ -11,26 +11,78 @@
   (load-file (expand-file-name "../org-sm-import.el" root))
   (load-file (expand-file-name "../org-sm-webcapture.el" root)))
 
-(ert-deftest org-sm-webcapture-test-bookmarklet-embeds-token-and-post-form ()
+(defconst org-sm-webcapture-test--harness
+  (expand-file-name "webcapture-harness.js"
+                    (file-name-directory (or load-file-name buffer-file-name)))
+  "Node script that runs generated JavaScript against a fake browser.")
+
+(defun org-sm-webcapture-test--run-js (mode js &rest args)
+  "Run JS through the harness in MODE with ARGS; return its report as alist."
+  (let ((file (make-temp-file "org-sm-js-" nil ".js" js)))
+    (unwind-protect
+        (with-temp-buffer
+          (unless (zerop (apply #'call-process "node" nil t nil
+                                org-sm-webcapture-test--harness mode file args))
+            (error "Harness failed: %s" (buffer-string)))
+          (json-parse-string (buffer-string) :object-type 'alist
+                             :array-type 'list))
+      (delete-file file))))
+
+(defun org-sm-webcapture-test--bookmarklet-run (&rest args)
+  "Generate the bookmarklet for token tok on 127.0.0.1:8842; run it with ARGS."
   (let ((org-sm-web--capture-token "tok")
+        (org-sm-web-bind "127.0.0.1")
         (httpd-port 8842)
         (kill-ring nil))
     (org-sm-webcapture-bookmarklet)
-    (let ((js (current-kill 0 t)))
-      (should (string-prefix-p "javascript:" js))
-      (should (string-match-p "POST" js))
-      (should (string-match-p ":8842/capture" js))
-      (should (string-match-p "tok" js))
-      ;; The selection must travel in the body, not the query string.
-      (should (string-match-p "name=k" js))
-      (should (string-match-p "getSelection" js))
-      ;; No selection falls back to the clipboard, sent as `clip' so the
-      ;; server asks before saving it.
-      (should (string-match-p "clipboard.readText" js))
-      (should (string-match-p "'clip'" js))
-      ;; Every click reuses one named popup window instead of a new tab.
-      (should (string-match-p "window.open('','org-sm'" js))
-      (should (string-match-p "f.target='org-sm'" js)))))
+    (apply #'org-sm-webcapture-test--run-js "bookmarklet" (current-kill 0 t) args)))
+
+(ert-deftest org-sm-webcapture-test-bookmarklet-hands-selection-to-pad ()
+  (skip-unless (executable-find "node"))
+  (let ((r (org-sm-webcapture-test--bookmarklet-run "选中" "-" "open")))
+    ;; The popup navigates straight to the pad: a cross-site navigation,
+    ;; which `upgrade-insecure-requests' (e.g. WeRead) leaves on http.
+    (should (equal (alist-get 'opened r)
+                   '("http://127.0.0.1:8842/capture?t=tok" "org-sm")))
+    ;; Sent once, only after the popup itself reports ready, only to the
+    ;; server's origin.
+    (should (equal (alist-get 'posted r)
+                   '((((t . "tok") (url . "https://src.example/a")
+                       (title . "Src title") (body . "选中") (clip . ""))
+                      "http://127.0.0.1:8842"))))
+    (should (= (alist-get 'listenersLeft r) 0))))
+
+(ert-deftest org-sm-webcapture-test-bookmarklet-falls-back-to-clipboard ()
+  ;; No selection: the clipboard goes as `clip', which the server only shows.
+  (skip-unless (executable-find "node"))
+  (let ((r (org-sm-webcapture-test--bookmarklet-run "" "剪贴板" "open")))
+    (should (equal (caar (alist-get 'posted r))
+                   '((t . "tok") (url . "https://src.example/a")
+                     (title . "Src title") (body . "") (clip . "剪贴板"))))))
+
+(ert-deftest org-sm-webcapture-test-bookmarklet-reports-blocked-popup ()
+  (skip-unless (executable-find "node"))
+  (let ((r (org-sm-webcapture-test--bookmarklet-run "选中" "-" "blocked")))
+    (should (= (length (alist-get 'alerts r)) 1))
+    (should-not (alist-get 'posted r))
+    (should (= (alist-get 'listenersLeft r) 0))))
+
+(ert-deftest org-sm-webcapture-test-pad-posts-handed-text-with-token ()
+  (skip-unless (executable-find "node"))
+  (let* ((org-sm-web--capture-token "tok")
+         (html (org-sm-webcapture--pad "" nil nil nil))
+         (script (and (string-match "<script>\\(.*\\)</script>" html)
+                      (match-string 1 html)))
+         (r (org-sm-webcapture-test--run-js "pad" script)))
+    ;; Opened by the bookmarklet, the pad asks its opener for the text.
+    (should (equal (alist-get 'readies r) '(("org-sm-ready" "*"))))
+    ;; A message without the token is ignored; the real one is posted back
+    ;; once, every field included, so the server decides what to save.
+    (should (= (alist-get 'afterWrong r) 0))
+    (should (= (alist-get 'submits r) 1))
+    (should (equal (alist-get 'fields r)
+                   '((url . "https://src.example/a") (title . "T")
+                     (body . "") (clip . "C"))))))
 
 (ert-deftest org-sm-webcapture-test-pad-url-carries-token ()
   (let ((org-sm-web--capture-token "tok")
