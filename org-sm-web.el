@@ -18,7 +18,7 @@
 ;;
 ;; Usage:
 ;;   (require 'org-sm-web)
-;;   (org-sm-web-start)               ; prints an IP:port for a trusted LAN
+;;   (org-sm-web-serve)               ; prints an IP:port for a trusted LAN
 ;;   ;; Set org-sm-web-bind to "127.0.0.1" for SSH-tunnel-only access.
 
 ;;; Code:
@@ -817,19 +817,13 @@ the server, so a server configured by another feature keeps its own root."
                  (t ""))))
 
 ;;;###autoload
-(defun org-sm-web-start ()
-  "Start the web server and serve the review UI.
-Kept for compatibility; it now behaves exactly like `org-sm-web-serve' and
-deliberately no longer restarts a running server."
-  (interactive)
-  (org-sm-web-serve))
-
-;;;###autoload
 (defun org-sm-web-stop ()
-  "Stop the org-sm review server."
+  "Stop the shared web server, and every route on it.
+simple-httpd runs one global instance, so this also stops other features'
+routes such as `/files/'.  `org-sm-web-serve' starts it again."
   (interactive)
   (httpd-stop)
-  (message "org-sm-web: stopped"))
+  (message "org-sm-web: stopped the shared server and all its routes"))
 
 (provide 'org-sm-web)
 ;;; org-sm-web.el ends here

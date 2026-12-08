@@ -247,6 +247,81 @@
   ;; The explain prompt no longer sends the model after a retired skill.
   (should-not (string-match-p "learning-coach" org-sm-gptel-system-explain)))
 
+;;;; ---- Leech context and qualifier rules in the rewrite request ------------
+
+(defmacro org-sm-gptel-test--with-cloze (agains &rest forms)
+  "Run FORMS at a cloze card that was rated `again' AGAINS times."
+  (declare (indent 1))
+  `(org-sm-gptel-test--with-card
+       (concat ":LOGBOOK:\n"
+               (apply #'concat
+                      (make-list ,agains "- cloze  :again  10m  [2026-01-01 Thu 10:00]\n"))
+               ":END:\n因为命中缓存，所以 {{延迟}} 下降")
+     (org-entry-put nil "SRS_TYPE" "cloze")
+     ,@forms))
+
+(defun org-sm-gptel-test--rewrite-request (mode)
+  "Return the user message `org-sm-gptel-request-rewrite' builds for MODE."
+  (let (sent)
+    (cl-letf (((symbol-function 'org-sm-gptel--card-request)
+               (lambda (text &rest _) (setq sent text))))
+      (org-sm-gptel-request-rewrite (org-sm-body-text) mode nil nil nil #'ignore))
+    sent))
+
+(ert-deftest org-sm-gptel-test-leech-refine-names-the-failure-causes ()
+  (org-sm-gptel-test--with-cloze 2
+    (let ((sent (org-sm-gptel-test--rewrite-request 'refine)))
+      (should (string-prefix-p "因为命中缓存，所以 {{延迟}} 下降\n\n【这张卡已答错 2 次" sent))
+      (dolist (cause '("歧义" "干扰" "缺前提"))
+        (should (string-search cause sent))))))
+
+(ert-deftest org-sm-gptel-test-leech-note-only-for-leeches-and-refine ()
+  ;; One lapse is noise: the card is not a leech yet.
+  (org-sm-gptel-test--with-cloze 1
+    (should-not (string-search "已答错" (org-sm-gptel-test--rewrite-request 'refine))))
+  ;; Simplify and custom prompts have their own task; the diagnosis would compete.
+  (org-sm-gptel-test--with-cloze 3
+    (should-not (string-search "已答错" (org-sm-gptel-test--rewrite-request 'simplify)))))
+
+(ert-deftest org-sm-gptel-test-leech-note-and-threshold-are-customizable ()
+  (org-sm-gptel-test--with-cloze 2
+    (let ((org-sm-gptel-leech-note "【这张卡 %d 次错】"))
+      (should (string-suffix-p "【这张卡 2 次错】" (org-sm-gptel-test--rewrite-request 'refine))))
+    ;; Raising the leech threshold above the card's count silences the note.
+    (let ((org-sm-leech-again-threshold 3))
+      (should-not (string-search "已答错" (org-sm-gptel-test--rewrite-request 'refine))))))
+
+(ert-deftest org-sm-gptel-test-workbench-rewrite-carries-leech-note ()
+  (org-sm-gptel-test--with-cloze 2
+    (let ((card (point-marker)) text)
+      (with-temp-buffer
+        (org-sm-capture-mode)
+        (insert "因为命中缓存，所以 {{延迟}} 下降")
+        (setq-local org-sm-capture-parent-marker card
+                    org-sm-capture-card-type 'cloze)
+        (cl-letf (((symbol-function 'completing-read) (lambda (&rest _) "refine"))
+                  ((symbol-function 'org-sm-gptel--card-request)
+                   (lambda (tx &rest _) (setq text tx))))
+          (org-sm-gptel-card-ai)))
+      (should (string-search "已答错 2 次" text)))))
+
+(ert-deftest org-sm-gptel-test-cloze-prompt-keeps-qualifiers-in-the-stem ()
+  (let ((system (org-sm-gptel--card-system 'cloze 'refine)))
+    (dolist (layer '("归属" "应然或实然" "范围" "框架口径"))
+      (should (string-search layer system))))
+  ;; Pronoun repair may also restore the attribution, scope and framework
+  ;; that extraction cut away; the context block must permit it.
+  (org-sm-gptel-test--with-card "前文。\n\n这一段。"
+    (org-entry-put nil "SOURCE" "[[page:/b.pdf::1][b]]")
+    (let ((from (string-match "这一段" (org-sm-body-text))))
+      (org-sm-extract 'topic "这一段。" from (+ from (length "这一段。"))))
+    (re-search-forward "^\\*\\* ")
+    (let (text)
+      (cl-letf (((symbol-function 'org-sm-gptel--card-request)
+                 (lambda (tx &rest _) (setq text tx))))
+        (org-sm-gptel-request-rewrite "这一段。" 'refine nil nil nil #'ignore))
+      (should (string-search "归属、范围和口径" text)))))
+
 ;;;; ---- Review event formatting (shared with org-ladder) --------------------
 
 (ert-deftest org-sm-test-card-at-point-and-actions ()

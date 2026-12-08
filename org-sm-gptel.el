@@ -135,9 +135,16 @@ quotes, which must stay verbatim to be located."
 1. 原文已有 1 个或多个 `{{...}}` 时：原文有几个 `{{...}}`（无论是单空，还是递进链条/正反对比的多空），输出必须原样保留这几个 `{{...}}` 所测的考点——不删减任何一个已有的空，不把空换到别的词上，也不额外多挖新空（换考点会破坏已有的记忆稳定性记录）。若原有空带有 `{{答案::提示}}` 消歧线索，一并保留。
 2. 原文还没有任何 `{{...}}` 时：在最核心的因果机制（为什么/怎么做，而非名称定义）处打上 1 个 `{{...}}`。
 3. 括号内长度：如果某个 `{{...}}` 里的文字超过 5 个词，可以微调精简括号内的字词，但所测的意思不能变。
-4. 题干瘦身与线索锚点：删掉与考点无关的背景铺垫、套话和多余分句，只保留能唯一定位 `{{...}}` 的最短因果或对比结构。如果是递进多空（如 `起点 → {{步骤1}} → {{步骤2}}`），必须保留明文的「起点」锚点，保证把空遮住后读者仍知道从哪里开始推导。
+4. 题干瘦身与线索锚点：删掉与考点无关的背景铺垫、套话和多余分句（第 7 条的限定语不在其列），只保留能唯一定位 `{{...}}` 的最短因果或对比结构。如果是递进多空（如 `起点 → {{步骤1}} → {{步骤2}}`），必须保留明文的「起点」锚点，保证把空遮住后读者仍知道从哪里开始推导。
 5. 句尾语义检索与按需消歧：单空卡片尽量调整为「前提/条件在前，`{{核心机制/结论}}` 在句尾」，迫使读者先读完整个前提再检索答案，防止靠前半句字面语感秒猜。默认不加 `::提示`；仅当遮住答案后存在多个不同维度或粒度的合法答案时，才在双冒号后补极短的答案形状/类别约束（如 `{{答案::填机制而非现象}}`），题干已能唯一锁死答案则不加，严禁在提示里写同义词或泄露字面线索。
-6. 禁止代劳：题干只保留能触发用户自己推导的最小线索，不要在题干里把答案同义复述一遍。"
+6. 禁止代劳：题干只保留能触发用户自己推导的最小线索，不要在题干里把答案同义复述一遍。
+7. 限定语：遮住 `{{...}}` 后，题干要让答案只在一个前提下成立。题干里已有的限定语原样保留，缺哪层补哪层，每处不超过 12 字：
+   ① 归属：观点写明持有者，如「罗尔斯认为…」「作者转述…」「批评者主张…」。
+   ② 应然或实然：「主张应当如何」和「实际如何运作」的答案常常相反，用措辞区分。
+   ③ 范围：时代、地域、人群、条件，如「在完全竞争市场中」。
+   ④ 框架口径：答案依赖某个理论或定义时写明，如「按 X 的定义」。
+   补充的限定语只取自正文和出处上下文。原文没有写明持有者、范围或口径时，保持原文的说法。
+   输出前自检：遮住出处和答案，半年后的读者能否判断这是谁、在什么前提下的说法？不能，就补上缺的那一层。"
   "System prompt for cloze refine operations."
   :type 'string :group 'org-sm-gptel)
 
@@ -555,10 +562,42 @@ TYPE and MODE/CUSTOM select the system prompt (see
           (t
            (funcall callback (car parsed) (cdr parsed) nil))))))))
 
-(defun org-sm-gptel--rewrite-span (bounds full type origin mode custom callback)
+(defun org-sm-gptel--leech-again-count ()
+  "Return how often the card at point was rated `again', or nil.
+nil unless the card is a leech (see `org-sm-leech-p'): a rewrite aimed at
+a failing card differs from polishing one that is merely due.  Also nil
+when point is not inside a card, e.g. a stale workbench parent marker."
+  (org-with-wide-buffer
+   (save-excursion
+     (when (org-sm--goto-enclosing-card)
+       (when-let* ((card (org-sm-card-at-point))
+                   ((org-sm-leech-p card org-sm-leech-again-threshold)))
+         (plist-get card :again-count))))))
+
+(defcustom org-sm-gptel-leech-note
+  (concat "【这张卡已答错 %d 次，当前题干不足以帮读者调出答案。"
+          "先判断最可能的原因，再只改题干，`{{...}}` 保持原样：\n"
+          "- 歧义：遮住答案后有第二个合理答案 → 补限定语（归属、范围、口径）或 `::提示`。\n"
+          "- 干扰：容易和相近概念混淆 → 题干写明区分点。\n"
+          "- 缺前提：答案依赖题干没写出的前提或因果 → 把它补进题干，"
+          "信息只取自正文和出处上下文。】")
+  "Format string for the diagnosis block of a leech's refine request.
+%d is the card's `again' count.  The three causes are the ones a stem can
+repair without touching the `{{...}}' blanks, whose review history
+`org-sm-gptel-system-cloze' protects.  The threshold that makes a card a
+leech is `org-sm-leech-again-threshold'."
+  :type 'string :group 'org-sm-gptel)
+
+(defun org-sm-gptel--leech-note (again)
+  "Return `org-sm-gptel-leech-note' for a card rated `again' AGAIN times."
+  (format org-sm-gptel-leech-note again))
+
+(defun org-sm-gptel--rewrite-span (bounds full type origin again mode custom callback)
   "Rewrite buffer BOUNDS within FULL bounds and call CALLBACK.
 Assembles local surrounding context (when BOUNDS is a sub-span of FULL) plus
-parent ORIGIN, then dispatches `org-sm-gptel--card-request'."
+parent ORIGIN, then dispatches `org-sm-gptel--card-request'.  AGAIN, the
+card's `again' count when it is a leech, adds the failure diagnosis to a
+refine request."
   (let* ((mode-sym (pcase mode
                      ((or 'refine "refine") 'refine)
                      ((or 'simplify "simplify") 'simplify)
@@ -576,10 +615,15 @@ parent ORIGIN, then dispatches `org-sm-gptel--card-request'."
     (when (string-empty-p raw)
       (user-error "No body text to rewrite"))
     (org-sm-gptel--card-request
-     (if (org-string-nw-p ctx)
-         (concat raw "\n\n【出处上下文：只用来补全正文里的代词和省略的主语，"
-                 "其中的其他内容不要写进正文】\n" ctx)
-       raw)
+     (string-join
+      (delq nil (list raw
+                      (when (org-string-nw-p ctx)
+                        (concat "【出处上下文：只用来补全正文里的代词，"
+                                "以及省略的主语、归属、范围和口径，"
+                                "其中的其他内容不要写进正文】\n" ctx))
+                      (when (and again (eq mode-sym 'refine))
+                        (org-sm-gptel--leech-note again))))
+      "\n\n")
      type mode-sym custom callback)))
 
 (defun org-sm-gptel-request-rewrite (text mode custom start end callback)
@@ -591,6 +635,7 @@ returned full body.  CALLBACK receives (BODY PICKS ERR)."
     (user-error "No body text to rewrite"))
   (let* ((type   (org-sm-type))
          (origin (org-sm-extract-origin))
+         (again  (org-sm-gptel--leech-again-count))
          (len    (length text))
          (sub-p  (and start end))
          (s      (or start 0))
@@ -602,7 +647,7 @@ returned full body.  CALLBACK receives (BODY PICKS ERR)."
       (org-sm-gptel--rewrite-span
        (cons (+ (point-min) s) (+ (point-min) e))
        (cons (point-min) (point-max))
-       type origin mode custom
+       type origin again mode custom
        (lambda (body picks err)
          (if err
              (funcall callback nil nil err)
@@ -647,13 +692,15 @@ back and extracts the surviving underlines in place."
          (end    (cdr bounds))
          (origin (when-let* ((card (org-sm--capture-live-marker)))
                    (org-with-point-at card (org-sm-extract-origin))))
+         (again  (when-let* ((card (org-sm--capture-live-marker)))
+                   (org-with-point-at card (org-sm-gptel--leech-again-count))))
          (buf    (current-buffer))
          (tick   (buffer-chars-modified-tick))
          (serial (cl-incf org-sm-gptel--request-serial)))
     (when region (deactivate-mark))
     (message "org-sm: asking AI (%s)..." label)
     (org-sm-gptel--rewrite-span
-     bounds full org-sm-capture-card-type origin mode custom
+     bounds full org-sm-capture-card-type origin again mode custom
      (lambda (body picks err)
        (cond
         (err (message "org-sm AI failed: %s" err))

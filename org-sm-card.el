@@ -134,11 +134,11 @@ Preserve point, restriction and buffer contents.  Return nil for non-cards."
           (outline-next-heading)))
       card)))
 
-(defun org-sm-cards-in-file (file)
-  "Read all cards in FILE without visiting it or retaining a file buffer.
-Use a visiting buffer's contents if present, including unsaved edits.
-The reverse outline stack accumulates descendant counts in linear time."
-  (let ((visiting (get-file-buffer file)) nodes cards stack)
+(defun org-sm-card-with-file-text (file fn)
+  "Call FN with point at the start of a hook-free temp Org buffer of FILE's text.
+A visiting buffer's contents win over the disk, so unsaved edits are seen;
+FILE is never visited, kept open or changed.  Return FN's value."
+  (let ((visiting (get-file-buffer file)))
     (with-temp-buffer
       (if visiting
           (insert (with-current-buffer visiting
@@ -148,10 +148,19 @@ The reverse outline stack accumulates descendant counts in linear time."
         (insert-file-contents file))
       (delay-mode-hooks (org-mode))
       (goto-char (point-min))
-      (while (re-search-forward org-heading-regexp nil t)
-        (beginning-of-line)
-        (push (cons (org-outline-level) (org-sm-card--entry)) nodes)
-        (forward-line 1)))
+      (funcall fn))))
+
+(defun org-sm-cards-in-file (file)
+  "Read all cards in FILE without visiting it or retaining a file buffer.
+Use a visiting buffer's contents if present, including unsaved edits.
+The reverse outline stack accumulates descendant counts in linear time."
+  (let (nodes cards stack)
+    (org-sm-card-with-file-text file
+      (lambda ()
+        (while (re-search-forward org-heading-regexp nil t)
+          (beginning-of-line)
+          (push (cons (org-outline-level) (org-sm-card--entry)) nodes)
+          (forward-line 1))))
     (dolist (node nodes)
       (let ((level (car node)) (card (cdr node)) (topics 0) (clozes 0))
         (while (and stack (> (caar stack) level))

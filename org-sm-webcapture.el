@@ -35,7 +35,7 @@
 ;;
 ;; Usage:
 ;;   (require 'org-sm-webcapture)
-;;   (org-sm-web-start)                  ; the endpoint lives on that server
+;;   (org-sm-web-serve)                  ; the endpoint lives on that server
 ;;   M-x org-sm-webcapture-bookmarklet   ; copy the bookmarklet
 ;;   M-x org-sm-webcapture-pad-url       ; copy the paste-pad URL to pin
 ;;

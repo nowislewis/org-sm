@@ -65,7 +65,7 @@ inherited.
   shows its disambiguation cue as ~[___ · hint]~ (during normal Org reading,
   ~::hint~ is hidden by font-lock so the sentence reads naturally).
 - On reveal (~r~), only ~[answer]~ is shown and the prompt offers FSRS ratings
-  (~a~ again / ~h~ hard / ~g~ good / ~e~ easy), plus ~x~ (~explain~ — logs
+  (~a~ again / ~h~ hard / ~r~ good / ~e~ easy), plus ~x~ (~explain~ — logs
   ~- explain~ to ~:LOGBOOK:~ and opens the card chat) and, on a leech, ~w~
   (~rewrite~ in the workbench).
 
@@ -120,6 +120,7 @@ Requires Emacs 29.1+, Org 9.6+, [[https://github.com/bohonghuang/fsrs.el][fsrs]]
 | ~org-sm-goto-source~              | ~o~ (leader)             | Jump to parent extract in vault, or open ~:SOURCE:~ link     |
 | ~org-sm-neural-start~             | ~n~ (in tree)            | Walk a card's semantic neighbourhood (ignores due dates)     |
 | ~org-sm-tree~                     |                          | Foldable overview tree of all cards in the vault             |
+| ~org-sm-lint-vault~               |                          | List cloze cards that need a human (error list, ~next-error~) |
 | ~org-sm-capture~                  |                          | Capture region/clipboard into an editable side buffer        |
 | ~org-sm-capture-page~             |                          | Capture a PDF page's text layer (~mutool~) with ~page:~ link |
 | ~org-sm-capture-clipboard-notify~ |                          | Save clipboard immediately as a topic card and notify        |
@@ -164,10 +165,10 @@ jumps to where you left off via ~org-sm--readpoint-target~:
 
 ** Stalled topics and leeches (=org-sm-card.el=)
 
-- ~org-sm-stalled-p~: a topic reviewed ~org-sm-stall-review-threshold~ (8)
+- ~org-sm-stalled-p~: a topic reviewed ~org-sm-stall-review-threshold~ (4)
   times without producing a single child card.  The prompt flags ~⚠~ and puts
   ~w~ (workbench) and ~d~ (dismiss) up front.
-- ~org-sm-leech-p~: a cloze rated ~again~ ~org-sm-leech-again-threshold~ (4)
+- ~org-sm-leech-p~: a cloze rated ~again~ ~org-sm-leech-again-threshold~ (2)
   times.  The prompt flags ~↻~ and offers ~w~ to reformulate or simplify it.
 
 ** Neural review (=org-sm-neural.el=)
@@ -238,6 +239,14 @@ consequences instead of "crucial", causal connectives preserved).
   the sentence (forcing full-premise reading before recall), and only trims
   surrounding fluff.  If a model response ever drops all ~{{...}}~ markers, the
   response is rejected before it can touch your draft.
+- *Qualifier retention & leech diagnosis:* trimming a cloze stem keeps the
+  qualifiers that make the answer unique (whose view, "should" vs. "does",
+  scope, framework), and restores them from the parent text when extraction cut
+  them away.  A cloze at ~org-sm-leech-again-threshold~ also gets a diagnosis
+  block (~org-sm-gptel-leech-note~: ambiguity, interference, missing premise)
+  in ~refine~ mode; the blanks stay untouched.  Both texts are plain
+  ~defcustom~ strings (~org-sm-gptel-system-cloze~ and the note), so editing
+  them in your config overrides the defaults.
 - *Push neighbourhood + 3-step provenance + Pull on demand:*
   - ~C-c C-a~ (workbench rewrite) pushes deterministic neighbourhood context
     (800 chars before/after the active region in the workbench plus 800 chars
@@ -293,7 +302,8 @@ The UI lives under its own =/app= prefix rather than at =/=, which means this
 package never claims =httpd-root=.  That variable stays free for a file server
 or another package, and =org-sm-web-serve= is idempotent: it starts the server
 only when it is stopped, and never restarts one another feature configured.
-=org-sm-web-start= remains as an alias with the same behaviour.
+=org-sm-web-stop= stops that single shared server, so any other route on it
+(a file server, for example) goes down too.
 
 - Serves the same ~org-sm-queue-order~ queue (taking the first 6 cards for a
   light session).
@@ -320,6 +330,25 @@ only when it is stopped, and never restarts one another feature configured.
 - HUD customisation hooks: ~org-sm-banner-function~,
   ~org-sm-feedback-function~, ~org-sm-finish-function~, ~org-sm-review-keys-hint~,
   and ~org-sm-set-header-line~ (used by ~org-ladder~).
+
+* Card Lint (=org-sm-lint.el=)
+
+~M-x org-sm-lint-vault~ lists the live cloze cards that need a human.  It
+only reports: it never edits a card and never calls the AI.  Each finding is
+an entry in a compilation buffer, so ~M-g n~ (~next-error~) jumps to the card
+and you decide what to do.  Three rules, most serious first:
+
+| Rule              | Meaning                                                        |
+|-------------------+----------------------------------------------------------------|
+| ~bad-marker~      | ~{{~ and ~}}~ do not pair up, nest, span a line, or are absent  |
+| ~sentence-answer~ | A blank holds a whole clause (it contains ~，。：！？~)          |
+| ~multi-point~     | Two or more numbered items share one card                      |
+
+~bad-marker~ mirrors the parser review uses, so a hit is a card that cannot
+review as written.  ~sentence-answer~ usually comes from selecting a whole
+sentence for a cloze extract.  ~multi-point~ also matches legitimate ordered
+steps, so expect some false alarms.  ~org-sm-lint-cloze~ is the pure function
+behind it: one card body in, a list of ~(RULE . DETAIL)~ out.
 
 * Tests & Maintenance
 
