@@ -56,6 +56,8 @@
 (autoload 'org-sm-sectionize-card "org-sm-import" nil t)
 (declare-function org-sm-gptel-card-ai "org-sm-gptel")
 (declare-function notifications-notify "notifications")
+(declare-function egfx-browser-eval-js "egfx-browser" (script &optional callback))
+(declare-function egfx-browser-state "egfx-browser" (&optional buffer))
 
 ;;;; ---- Customization -------------------------------------------------------
 
@@ -904,6 +906,34 @@ never changes where the next unrelated capture goes."
     (with-current-buffer buf (org-sm--capture-show-hint))
     buf))
 
+(defconst org-sm--egfx-selection-script "window.getSelection().toString()"
+  "Read the DOM selection without depending on egfx's internal JS bridge.")
+
+(defun org-sm--capture-from-egfx ()
+  "Capture the current WebView selection asynchronously as a web extract.
+The DOM selection lives in the native WebView, not in the Emacs buffer.
+Use the public JavaScript evaluation interface and standard DOM selection,
+rather than egfx's private bridge; return the text directly so an old
+kill-ring entry cannot be mistaken for this capture while it is pending."
+  (let* ((origin (current-buffer))
+         (state (egfx-browser-state))
+         (context (list :kind 'web
+                        :url (plist-get state :url)
+                        :link (plist-get state :url)
+                        :label (org-sm-source--short
+                                (or (org-string-nw-p (plist-get state :title))
+                                    (plist-get state :url))))))
+    (egfx-browser-eval-js
+     org-sm--egfx-selection-script
+     (lambda (ok text)
+       (when (buffer-live-p origin)
+         (unless ok
+           (user-error "org-sm: cannot read web selection: %s" text))
+         (let ((text (string-trim (if (stringp text) text ""))))
+           (unless (org-string-nw-p text)
+             (user-error "org-sm: no readable selection in web page"))
+           (org-sm--capture-buffer text nil nil context)))))))
+
 ;;;###autoload
 (defun org-sm-capture ()
   "Capture region/clipboard into an editable buffer, then commit as topic card(s).
@@ -920,13 +950,15 @@ splitting happen later, when you review the card, via
 
 When the capture comes from a PDF, EPUB or web page, a provenance link is
 appended (see `org-sm-source') and the card is filed with the rest of that
-document's cards rather than in the shared inbox.  A PDF page cannot be
-selected inside Emacs, so there this delegates to `org-sm-capture-page'."
+document's cards rather than in the shared inbox.  A PDF page in Emacs uses
+`org-sm-capture-page'; a native WebView must expose a DOM selection instead."
   (interactive)
-  (let ((context (org-sm-source-context)))
-    (if (eq (plist-get context :kind) 'pdf)
-        (org-sm-capture-page)
-      (org-sm--capture-buffer (org-sm--grab-content) nil nil context))))
+  (if (derived-mode-p 'egfx-browser-mode)
+      (org-sm--capture-from-egfx)
+    (let ((context (org-sm-source-context)))
+      (if (eq (plist-get context :kind) 'pdf)
+          (org-sm-capture-page)
+        (org-sm--capture-buffer (org-sm--grab-content) nil nil context)))))
 
 ;;;###autoload
 (defun org-sm-capture-page ()
